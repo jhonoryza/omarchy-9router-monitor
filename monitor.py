@@ -30,9 +30,13 @@ JSON line; it exits 2 on HTTP 401 (session expired), 1 on network/stall
 errors, and 0 on a clean stream end or --max-seconds expiry.
 """
 
+import errno
 import http.cookiejar
+import io
 import json
 import os
+import secrets
+import stat
 import sys
 import time
 import urllib.error
@@ -57,6 +61,206 @@ COOKIE_DIR = os.path.join(
     "9router",
 )
 COOKIE_PATH = os.path.join(COOKIE_DIR, "cookies.txt")
+COOKIE_NAME = "cookies.txt"
+MAX_COOKIE_BYTES = 64 * 1024
+
+
+def _secure_state_dirfd():
+    base = os.environ.get(
+        "XDG_STATE_HOME",
+        os.path.join(os.path.expanduser("~"), ".local", "state"),
+    )
+    full = os.path.normpath(os.path.join(base, "omarchy", "9router"))
+    if not os.path.isabs(full):
+        raise OSError(errno.EINVAL, "state path is not absolute")
+    parts = [p for p in full.split(os.sep) if p not in ("", ".")]
+    if ".." in parts:
+        raise OSError(errno.EINVAL, "state path escapes")
+    euid = os.geteuid()
+    cur = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for i, comp in enumerate(parts):
+            managed = i >= len(parts) - 2
+            try:
+                nxt = os.open(
+                    comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur
+                )
+            except FileNotFoundError:
+                if not managed:
+                    raise
+                os.mkdir(comp, 0o700, dir_fd=cur)
+                nxt = os.open(
+                    comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur
+                )
+            if not stat.S_ISDIR(os.fstat(nxt).st_mode):
+                os.close(nxt)
+                raise OSError(errno.ENOTDIR, "state component is not a directory")
+            st = os.fstat(nxt)
+            if managed:
+                if st.st_uid != euid or (st.st_mode & 0o022):
+                    os.close(nxt)
+                    raise OSError(errno.EPERM, "state directory has unsafe owner/mode")
+                try:
+                    os.fchmod(nxt, 0o700)
+                except OSError:
+                    pass
+            elif st.st_uid not in (0, euid):
+                os.close(nxt)
+                raise OSError(errno.EPERM, "state parent has unsafe owner")
+            os.close(cur)
+            cur = nxt
+        return cur
+    except OSError:
+        try:
+            os.close(cur)
+        except OSError:
+            pass
+        raise
+
+
+def _load_cookies_secure(jar):
+    try:
+        dirfd = _secure_state_dirfd()
+    except OSError:
+        return
+    try:
+        try:
+            fd = os.open(COOKIE_NAME, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dirfd)
+        except OSError:
+            return
+        try:
+            st = os.fstat(fd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+                or (st.st_mode & 0o077)
+                or st.st_size > MAX_COOKIE_BYTES
+            ):
+                return
+            total = 0
+            chunks = []
+            while True:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_COOKIE_BYTES:
+                    return
+                chunks.append(chunk)
+            text = b"".join(chunks).decode("utf-8", "replace")
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            jar._really_load(
+                io.StringIO(text), COOKIE_PATH, True, True,
+            )
+        except (OSError, ValueError, AttributeError):
+            pass
+        except Exception:
+            pass
+    finally:
+        try:
+            os.close(dirfd)
+        except OSError:
+            pass
+
+
+def _save_cookies_secure(jar):
+    try:
+        dirfd = _secure_state_dirfd()
+    except OSError:
+        return
+    try:
+        buf = io.StringIO()
+        buf.write(http.cookiejar.NETSCAPE_HEADER_TEXT)
+        now = time.time()
+        for cookie in jar:
+            if cookie.discard or (cookie.expires is not None and cookie.is_expired(now)):
+                continue
+            domain = cookie.domain
+            secure = "TRUE" if cookie.secure else "FALSE"
+            initial_dot = "TRUE" if domain.startswith(".") else "FALSE"
+            expires = "" if cookie.expires is None else str(cookie.expires)
+            if cookie.value is None:
+                name, value = "", cookie.name
+            else:
+                name, value = cookie.name, cookie.value
+            if cookie.has_nonstandard_attr(http.cookiejar.HTTPONLY_ATTR):
+                domain = http.cookiejar.HTTPONLY_PREFIX + domain
+            buf.write(
+                "\t".join(
+                    [domain, initial_dot, cookie.path, secure, expires, name, value]
+                )
+                + "\n"
+            )
+        data = buf.getvalue().encode("utf-8")
+        if len(data) > MAX_COOKIE_BYTES:
+            return
+        tmp = ".%s.tmp.%d.%s" % (COOKIE_NAME, os.getpid(), secrets.token_hex(8))
+        try:
+            tmpfd = os.open(
+                tmp,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=dirfd,
+            )
+        except OSError:
+            return
+        try:
+            try:
+                os.fchmod(tmpfd, 0o600)
+            except OSError:
+                pass
+            st = os.fstat(tmpfd)
+            if (
+                not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+            ):
+                raise OSError(errno.EPERM, "temp cookie file is unsafe")
+            view = memoryview(data)
+            while view:
+                written = os.write(tmpfd, view)
+                view = view[written:]
+            os.fsync(tmpfd)
+        except OSError:
+            try:
+                os.close(tmpfd)
+            except OSError:
+                pass
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
+            return
+        try:
+            os.close(tmpfd)
+        except OSError:
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
+            return
+        try:
+            os.rename(tmp, COOKIE_NAME, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+            try:
+                os.fsync(dirfd)
+            except OSError:
+                pass
+        except OSError:
+            try:
+                os.unlink(tmp, dir_fd=dirfd)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.close(dirfd)
+        except OSError:
+            pass
 
 
 def fail(reason):
@@ -112,12 +316,9 @@ def read_bounded(resp, limit=MAX_RESPONSE_BYTES):
 
 
 def build_opener(base):
-    jar = http.cookiejar.MozillaCookieJar(COOKIE_PATH)
-    try:
-        if os.path.exists(COOKIE_PATH):
-            jar.load(ignore_discard=True, ignore_expires=True)
-    except OSError:
-        pass
+    jar = http.cookiejar.MozillaCookieJar()
+    jar.filename = COOKIE_PATH
+    _load_cookies_secure(jar)
     origin = urllib.parse.urlparse(base)
     redirects = SameOriginRedirectHandler((origin.scheme, origin.netloc))
     opener = urllib.request.build_opener(
@@ -180,9 +381,7 @@ def do_login(opener, jar, base, password):
     if status != 200 or not body.get("success"):
         raise RuntimeError(body.get("error") or "login rejected")
     try:
-        os.makedirs(COOKIE_DIR, mode=0o700, exist_ok=True)
-        jar.save(ignore_discard=True, ignore_expires=True)
-        os.chmod(COOKIE_PATH, 0o600)
+        _save_cookies_secure(jar)
     except OSError:
         pass
     return True
