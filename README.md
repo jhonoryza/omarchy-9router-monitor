@@ -1,21 +1,28 @@
 # 9Router Monitor for Omarchy
 
-A navbar pill for the [9Router](https://github.com/decolua/9router) dashboard (Omarchy / Quickshell bar widget).
+A compact icon-only bar widget for the [9Router](https://github.com/decolua/9router) dashboard (Omarchy / Quickshell bar widget).
 
 ![preview](preview.png)
 
-Idle shows the last-used model. While requests flow through the gateway the
-pill lights up: white text over a rainbow equalizer backdrop that dances like
-an audio visualizer, plus a gentle pulse. Click for a panel with live
-requests, total token usage over the last 30 days (with a per-model
-breakdown), and dashboard login when the session expires.
+One 27px slot, the same width as the shell's other bar icons: a custom
+four-point spark mark that stays calm while idle, lights up in the theme
+accent with a pulsing glow and a thin orbiting arc while a request is in
+flight, turns urgent when the session expires, and dims while
+connecting/offline. Click for a panel with live requests, total token usage
+over the last 30 days (with a per-model breakdown), and dashboard login when
+the session expires.
 
 ## What it does
 
-- **Always-visible pill** — `last: <model>` when idle, `<model>` while
-  traffic flows, `login needed` (amber) when the dashboard session expires.
+- **Icon-only bar widget** — a custom `RouterIcon.qml` spark in a compact
+  27px slot (no model label, no fixed-width pill), leaving the bar room for
+  other widgets. Hover tooltip still names the last model and state.
+- **In-flight animation** — when a request arrives the spark turns the theme
+  accent with a breathing glow behind it and a thin orbiting arc (respects
+  reduced-motion); idle is a calm static icon, an expired session shows the
+  urgent colour, and connecting/offline dims the mark.
 - **Live updates** — follows the dashboard SSE stream
-  (`/api/usage/stream`), so the pill flips instantly on request
+  (`/api/usage/stream`), so the widget flips instantly on request
   start/finish instead of waiting for a poll boundary. A slow heartbeat
   poll stays as a safety net and revives a dead stream.
 - **Busy detection that actually works** — 9Router only records requests on
@@ -34,8 +41,6 @@ breakdown), and dashboard login when the session expires.
   the login keyring (`secret-tool`) for silent auto re-login. The password
   travels over process stdin, never argv; cookies live `0600` under
   `~/.local/state/omarchy/9router/`.
-- **Fixed-width pill with marquee** — the pill never shifts the bar;
-  long model names scroll back and forth, short ones sit centered.
 - **Click actions** — left: panel · right: open dashboard · middle: refresh.
 
 ## Requirements
@@ -76,7 +81,8 @@ secret-tool clear service omarchy-9router account dashboard-password  # remember
 |----------------|-----------------------------------------------------------|
 | `manifest.json`| Plugin metadata + settings schema                         |
 | `Service.qml`  | Singleton: polling, SSE tail, login/keyring, shared state |
-| `BarWidget.qml`| Navbar pill: text, rainbow + equalizer animation          |
+| `BarWidget.qml`| Compact 27px icon widget: idle/in-flight states, glow + orbit animation |
+| `RouterIcon.qml`| Custom four-point spark mark drawn as an SVG path        |
 | `Panel.qml`    | Popup: live requests, 30-day token usage + per-model breakdown, login form |
 | `monitor.py`   | Stdlib fetcher: cookie login, one-shot, `--stream` and `--usage` modes |
 
@@ -88,8 +94,6 @@ secret-tool clear service omarchy-9router account dashboard-password  # remember
 | `dashboardPort`    | `20128`                 | Dashboard listening port — editable from the panel   |
 | `baseUrl`          | `http://localhost:20128`| Full URL, legacy fallback when host/port are empty   |
 | `refreshSeconds`   | `5`                     | Heartbeat poll interval (stream carries live updates)|
-| `showModelLabel`   | `true`                  | `false` leaves only the status dot                   |
-| `pillWidth`        | `200`                   | Fixed pill width (120-400); long names marquee inside |
 | `rememberPassword` | `true`                  | Store password in keyring for auto re-login          |
 
 ## License

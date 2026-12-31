@@ -2,20 +2,18 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
-// Bar pill for the 9Router dashboard.
+// Compact icon-only bar widget for the 9Router dashboard.
 //
-// Text-only pill, no icon: the status line is the whole content. Idle shows
-// the last model in the normal bar color. While traffic flows the label
-// cycles through the rainbow plus a spinner and a gentle pulse. Expired
-// session shows "login needed" in urgent — click to open login.
-//
-// NOTE: content goes through WidgetButton.text (the button's own label).
-// Earlier revisions painted a custom Row inside the button while leaving
-// text="" — WidgetButton treats empty text as "no visual content" and sets
-// opacity 0, which blanked the whole pill. Status text is composed into one
-// label string instead, the same way the keyboard-layout widget does.
+// One 27px slot, the same width as the shell's other bar icons: a custom
+// four-point spark mark. Idle is calm and static in the bar foreground; while
+// a request is in flight the spark lights up in the theme accent with a
+// pulsing glow and a thin orbiting arc; an expired session shows the urgent
+// colour; connecting/offline dims the mark. Left-click opens the popup
+// (30-day token usage, per-model breakdown, login), right-click opens the
+// dashboard, middle-click refreshes.
 BarWidget {
   id: root
   moduleName: "jhonoryza.9router"
@@ -24,15 +22,6 @@ BarWidget {
   // the shell.json entry id (e.g. vm.9router), and the service registry is
   // keyed by that same installed id.
   readonly property string pluginId: root.moduleName
-  readonly property bool showLabel: setting("showModelLabel", true) === true
-    || String(setting("showModelLabel", "true")) === "true"
-  // Fixed pill width in spacing units so the bar never shifts when the
-  // model name changes length. The label elides inside it; the full name
-  // stays visible in the tooltip and the panel.
-  readonly property int pillWidth: {
-    var w = parseInt(setting("pillWidth", 200), 10)
-    return isFinite(w) ? Math.max(120, Math.min(400, w)) : 200
-  }
   property var svc: null
 
   function bindService() {
@@ -159,6 +148,7 @@ BarWidget {
   readonly property bool busy: root.svc ? root.svc.hasActivity : false
   readonly property bool expired: root.svc ? root.svc.auth === "expired" : false
   readonly property bool booting: root.svc ? root.svc.auth === "unknown" : true
+  readonly property bool offline: root.svc ? String(root.svc.errorText || "") !== "" : false
   readonly property string modelName: root.svc ? String(root.svc.displayModel || "") : ""
   readonly property string providerName: {
     if (!root.svc) return ""
@@ -166,52 +156,10 @@ BarWidget {
     return String(root.svc.lastProvider || "")
   }
 
-  readonly property string shortModel: {
-    var name = root.modelName
-    if (!name) return ""
-    // "kr/claude-sonnet-4.5" -> "claude-sonnet-4.5"; keep it bar-sized.
-    var slash = name.lastIndexOf("/")
-    if (slash >= 0) name = name.slice(slash + 1)
-    // Length is NOT capped: the fixed-width pill marquees overflowing
-    // text instead of cutting it.
-    return name
-  }
-
-  // One glance, no click needed: the state line is the whole pill.
-  // busy -> "model" / idle -> "last: model" /
-  // expired -> "login needed" / never-seen -> "no requests yet".
-  readonly property string stateText: {
-    if (root.expired) return "login needed"
-    if (root.busy) return root.shortModel !== "" ? root.shortModel : "working…"
-    if (root.shortModel !== "") return "last: " + root.shortModel
-    if (root.booting) return "…"
-    if (root.svc && root.svc.errorText !== "") return "offline"
-    return "no requests yet"
-  }
-
-  // Muted rainbow flow while busy: hue loops 0->1 (red->red, so the wrap
-  // is seamless). Kept pastel and calm — low saturation, high lightness —
-  // so it reads as an ambient glow rather than a flashing alert.
-  property real flowHue: 0
-  readonly property color flowColor: Qt.hsla(root.flowHue, 0.38, 0.68, 1.0)
-
-  NumberAnimation on flowHue {
-    running: root.busy
-    loops: Animation.Infinite
-    from: 0
-    to: 1
-    duration: 6000
-    easing.type: Easing.Linear
-  }
-
-  readonly property string buttonText: {
-    if (!root.showLabel) return "\u25cf"
-    return root.stateText
-  }
-
-  onBusyChanged: {
-    if (root.busy) root.eqReset()
-  }
+  readonly property color idleColor: root.bar ? root.bar.barForeground : Commons.Color.foreground
+  readonly property color busyColor: Qt.lighter(Commons.Color.accent, 1.35)
+  readonly property color alertColor: Commons.Color.urgent
+  readonly property color iconColor: root.expired ? root.alertColor : (root.busy ? root.busyColor : root.idleColor)
 
   readonly property string tooltipText: {
     if (root.expired) return "9Router session expired — click to log in"
@@ -239,67 +187,91 @@ BarWidget {
 
   Component.onCompleted: bindService()
 
-  // ---- equalizer backdrop --------------------------------------------------
-  // Bar count follows the pill width so bars never crowd or stretch: ~one
-  // bar per 7px of slot. Levels random-walk toward a new target every tick
-  // (140ms, in sync with the spinner), eased by Behavior for liquid motion
-  // instead of jittery jumps. Bars paint behind the label at low alpha, so
-  // the text stays readable while the backdrop dances.
-  // Fixed bar count: referencing button.implicitWidth here created a
-  // dependency loop (button width derives from label width), which
-  // silently killed the whole widget on load.
-  readonly property int eqCount: 16
-  property var eqLevels: []
-  property var eqTargets: []
-  property int eqSeed: 12345
-
-  function eqRandom() {
-    // Deterministic PRNG (mulberry32): no Math.random needed, and the dance
-    // stays identical across monitors showing the same widget.
-    eqSeed = (eqSeed + 0x6D2B79F5) & 0xFFFFFFFF
-    var t = eqSeed
-    t = (t ^ (t >>> 15)) & 0xFFFFFFFF
-    t = (t * (t | 1)) & 0xFFFFFFFF
-    t = (t ^ (t + ((t ^ (t >>> 7)) & 0xFFFFFFFF))) & 0xFFFFFFFF
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-
-  function eqReset() {
-    var n = root.eqCount
-    var levels = []
-    var targets = []
-    for (var i = 0; i < n; i++) { levels.push(0.15); targets.push(0.15) }
-    root.eqLevels = levels
-    root.eqTargets = targets
-  }
-
-  function eqStep() {
-    var n = root.eqCount
-    var levels = root.eqLevels.slice()
-    var targets = root.eqTargets.slice()
-    while (levels.length < n) { levels.push(0.15); targets.push(0.15) }
-    levels.length = n
-    targets.length = n
-    for (var i = 0; i < n; i++) {
-      // Neighbor coupling: each bar drifts toward its target, and targets
-      // re-roll near the local average — adjacent bars move like a wave
-      // instead of flickering independently.
-      var left = i > 0 ? levels[i - 1] : levels[i]
-      var right = i < n - 1 ? levels[i + 1] : levels[i]
-      var wave = (left + levels[i] + right) / 3
-      if (root.eqRandom() < 0.45) targets[i] = Math.max(0.08, Math.min(1.0, wave + (root.eqRandom() - 0.45) * 1.1))
-      var t = targets[i]
-      levels[i] = levels[i] + (t - levels[i]) * 0.45
+  // ---- in-flight glow behind the icon ---------------------------------------
+  Rectangle {
+    id: glow
+    anchors.centerIn: parent
+    width: 24
+    height: 24
+    radius: width / 2
+    visible: root.busy
+    opacity: 0.5
+    scale: 1.0
+    gradient: Gradient {
+      GradientStop { position: 0.0; color: Util.alpha(root.busyColor, 0.6) }
+      GradientStop { position: 0.55; color: Util.alpha(root.busyColor, 0.22) }
+      GradientStop { position: 1.0; color: Util.alpha(root.busyColor, 0.0) }
     }
-    root.eqLevels = levels
-    root.eqTargets = targets
+
+    SequentialAnimation on opacity {
+      running: root.busy && !Style.reduceMotion
+      loops: Animation.Infinite
+      NumberAnimation { from: 0.35; to: 0.85; duration: 650; easing.type: Easing.InOutQuad }
+      NumberAnimation { from: 0.85; to: 0.35; duration: 650; easing.type: Easing.InOutQuad }
+    }
+    SequentialAnimation on scale {
+      running: root.busy && !Style.reduceMotion
+      loops: Animation.Infinite
+      NumberAnimation { from: 0.85; to: 1.15; duration: 650; easing.type: Easing.InOutQuad }
+      NumberAnimation { from: 1.15; to: 0.85; duration: 650; easing.type: Easing.InOutQuad }
+    }
   }
 
-  Timer {
-    interval: 140
-    running: root.busy
-    repeat: true
-    onTriggered: root.eqStep()
+  // ---- orbiting arc while a request is in flight -----------------------------
+  Canvas {
+    id: orbit
+    anchors.centerIn: parent
+    width: 20
+    height: 20
+    visible: root.busy
+    rotation: 0
+    renderStrategy: Canvas.Cooperative
+
+    onPaint: {
+      var ctx = getContext("2d")
+      ctx.reset()
+      var r = width / 2 - 1.3
+      if (r <= 0) return
+      ctx.beginPath()
+      ctx.arc(width / 2, height / 2, r, 0, Math.PI * 1.3, false)
+      ctx.lineWidth = 1.6
+      ctx.lineCap = "round"
+      ctx.strokeStyle = root.busyColor
+      ctx.stroke()
+    }
+
+    Connections {
+      target: root
+      function onBusyColorChanged() { orbit.requestPaint() }
+    }
+
+    NumberAnimation on rotation {
+      running: root.busy && !Style.reduceMotion
+      loops: Animation.Infinite
+      from: 0
+      to: 360
+      duration: 1200
+      easing.type: Easing.Linear
+    }
+  }
+
+  BarIconButton {
+    id: button
+    anchors.fill: parent
+    bar: root.bar
+    dimmed: !root.busy && !root.expired && (root.booting || root.offline)
+    iconComponent: Component {
+      RouterIcon {
+        iconSize: button.iconSize
+        color: root.iconColor
+      }
+    }
+    tooltipText: root.tooltipText
+    onPressed: function(code) {
+      if (code === Qt.RightButton) { root.openDashboard(); return }
+      if (code === Qt.MiddleButton) { root.refresh(); return }
+      root.togglePanel()
+    }
   }
 
   // Retry binding until the async service creation catches up. Stops itself
@@ -324,133 +296,6 @@ BarWidget {
     onLoaded: {
       root.injectPanel()
       Qt.callLater(root.injectPanel)
-    }
-  }
-
-  WidgetButton {
-    id: button
-    anchors.fill: parent
-    bar: root.bar
-    // Equalizer backdrop: one dancing bar per slot, painted behind the
-    // label. Visible only while busy; idle keeps the clean flat pill.
-    // Deliberately subtle: low opacity, capped height, pastel fill — an
-    // ambient shimmer, not a strobe.
-    Row {
-      anchors.fill: parent
-      anchors.leftMargin: 4
-      anchors.rightMargin: 4
-      anchors.topMargin: 7
-      anchors.bottomMargin: 7
-      spacing: 2
-      visible: root.busy
-      opacity: 0.28
-
-      Repeater {
-        model: root.eqCount
-
-        Rectangle {
-          required property int index
-          width: Math.max(1, (parent.width - (root.eqCount - 1) * 2) / root.eqCount)
-          // Anchor grows from the bottom: tall bars rise, short bars sink.
-          // Capped at 70% so bars stay a backdrop and never touch the text.
-          anchors.bottom: parent.bottom
-          height: parent.height * 0.7 * (index < root.eqLevels.length ? root.eqLevels[index] : 0.15)
-          radius: width / 2
-          color: root.flowColor
-
-          Behavior on height {
-            NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
-          }
-        }
-      }
-    }
-
-    text: root.buttonText
-    // The built-in label cannot do bold or outline — hide it and let
-    // boldLabel own both sizing reference and painting inside the fixed
-    // slot below.
-    labelVisible: false
-    fixedWidth: root.vertical ? -1 : Style.spaceReal(root.pillWidth)
-    fontSize: Style.font.caption
-    tooltipText: root.tooltipText
-    horizontalMargin: 6
-    // Busy keeps the text solid white on top of the rainbow equalizer;
-    // expired paints urgent. Same active mechanism as the microphone's
-    // in-use state.
-    active: root.busy || root.expired
-    activeColor: root.expired ? Color.urgent : "#FFFFFF"
-    onPressed: function(code) {
-      if (code === Qt.RightButton) { root.openDashboard(); return }
-      if (code === Qt.MiddleButton) { root.refresh(); return }
-      root.togglePanel()
-    }
-
-    // Bold copy of the label with a bar-background outline, so the text
-    // stays on top of the dancing equalizer behind it. A clipped viewport
-    // the width of the fixed slot; overflowing text marquees back and
-    // forth, short text sits still and centered.
-    Item {
-      id: marqueeClip
-      anchors.left: parent.left
-      anchors.right: parent.right
-      anchors.leftMargin: button.scaledHorizontalMargin
-      anchors.rightMargin: button.scaledHorizontalMargin
-      anchors.verticalCenter: parent.verticalCenter
-      height: boldLabel.implicitHeight
-      clip: true
-
-      readonly property bool needsScroll: boldMetrics.implicitWidth > width + 1
-
-      Text {
-        id: boldLabel
-        height: parent.height
-        textFormat: Text.PlainText
-        text: root.buttonText
-        x: marqueeClip.needsScroll ? -marqueeClip.scrollPos : (marqueeClip.width - implicitWidth) / 2
-        color: button.active && button.useActiveColor ? button.activeColor : button.foreground
-        font.family: button.fontFamily
-        font.pixelSize: button.fontSize
-        font.bold: false
-        style: Text.Outline
-        styleColor: root.bar ? root.bar.background : Color.background
-        renderType: Text.NativeRendering
-        verticalAlignment: Text.AlignVCenter
-      }
-
-      // Off-screen measure of the full text in the same font.
-      Text {
-        id: boldMetrics
-        visible: false
-        textFormat: Text.PlainText
-        text: root.buttonText
-        font.family: button.fontFamily
-        font.pixelSize: button.fontSize
-      }
-
-      // Ping-pong driver: rest left, glide right, rest right, glide back.
-      // Duration scales with overflow so long names do not race.
-      property real scrollPos: 0
-      property int scrollRange: Math.max(0, Math.round(boldMetrics.implicitWidth - width))
-      property int scrollMs: Math.max(1800, Math.min(6000, scrollRange * 35))
-
-      SequentialAnimation on scrollPos {
-        running: marqueeClip.needsScroll
-        loops: Animation.Infinite
-        PauseAnimation { duration: 1400 }
-        NumberAnimation { to: marqueeClip.scrollRange; duration: marqueeClip.scrollMs; easing.type: Easing.InOutQuad }
-        PauseAnimation { duration: 1400 }
-        NumberAnimation { to: 0; duration: marqueeClip.scrollMs; easing.type: Easing.InOutQuad }
-      }
-      onNeedsScrollChanged: if (!needsScroll) scrollPos = 0
-    }
-
-    // Soft breathing under the color flow while traffic runs — shallow so
-    // it feels alive without flashing.
-    SequentialAnimation on opacity {
-      running: root.busy
-      loops: Animation.Infinite
-      NumberAnimation { to: 0.85; duration: 900; easing.type: Easing.InOutQuad }
-      NumberAnimation { to: 1.0; duration: 900; easing.type: Easing.InOutQuad }
     }
   }
 

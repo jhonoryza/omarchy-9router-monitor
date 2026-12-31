@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "jhonoryza.9router",
   "name": "9Router Monitor",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "jhonoryza",
   "license": "MIT",
-  "description": "Navbar pill for the 9Router dashboard: pulses while a model request is in flight, shows the last-used model when idle, and its popup shows total token usage over the last 30 days with a per-model breakdown plus dashboard login (with a password prompt UI) when the session expires.",
+  "description": "Compact icon-only bar widget for the 9Router dashboard: a spark mark that animates while a model request is in flight, and a popup with total token usage over the last 30 days, a per-model breakdown, and dashboard login (with a password prompt UI) when the session expires.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "9Router Monitor",
-    "description": "Live model-request indicator with a 30-day token usage popup for the 9Router dashboard",
+    "description": "Icon-only live model-request indicator with a 30-day token usage popup for the 9Router dashboard",
     "category": "Status",
     "allowMultiple": false,
     "defaultSection": "right",
@@ -25,9 +25,7 @@
       "dashboardHost": "localhost",
       "dashboardPort": 20128,
       "refreshSeconds": 5,
-      "showModelLabel": true,
-      "rememberPassword": true,
-      "pillWidth": 200
+      "rememberPassword": true
     },
     "schema": [
       {
@@ -65,28 +63,11 @@
         "description": "How often to ask the dashboard for active and recent model requests."
       },
       {
-        "key": "showModelLabel",
-        "type": "boolean",
-        "label": "Show model name in the bar",
-        "defaultValue": true,
-        "description": "Off leaves only the activity dot, for a narrower pill."
-      },
-      {
         "key": "rememberPassword",
         "type": "boolean",
         "label": "Remember dashboard password",
         "defaultValue": true,
         "description": "Keeps the dashboard password in the login keyring so an expired session re-authenticates on its own. Off means typing it again every time the session expires."
-      },
-      {
-        "key": "pillWidth",
-        "type": "integer",
-        "label": "Pill width",
-        "min": 120,
-        "max": 400,
-        "step": 10,
-        "defaultValue": 200,
-        "description": "Fixed pill width in spacing units. Long model names elide inside it so the bar never shifts."
       }
     ]
   },
