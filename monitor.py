@@ -22,6 +22,26 @@ Data sources (first success wins):
     - GET /api/usage/request-logs
     - GET /api/usage/history
 
+Usage mode (--usage) prints the dashboard's 30-day token totals instead:
+
+    {"ok": true, "authenticated": true, "usage": {
+        "period": "30d", "requests": N, "errors": N, "successRate": N,
+        "inputTokens": N, "outputTokens": N, "cachedTokens": N,
+        "totalTokens": N, "cost": N,
+        "models": [{"model": "...", "provider": "...", "requests": N,
+                    "inputTokens": N, "outputTokens": N,
+                    "cachedTokens": N, "totalTokens": N,
+                    "avgSpeed": N, "lastUsed": "..."}]}}
+
+    GET /api/usage/stats?period=30d supplies totalPromptTokens (input),
+    totalCompletionTokens (output), totalCachedTokens (cached input, a
+    subset of input) and the request/error/cost counters. totalTokens is
+    input + output, the same sum the dashboard uses for its chart and daily
+    totals; cached tokens are not added on top because they are already
+    part of the input count. byModel feeds the per-model breakdown rows,
+    sorted by total tokens descending; zero-token (failed-only) rows are
+    dropped so the rows sum to the grand total.
+
 Only stdlib is used. Never prints the password.
 
 One-shot mode prints a single snapshot and always exits 0. Stream mode
@@ -48,12 +68,16 @@ TIMEOUT = 12
 # login replies). A compromised or faulty server must not be able to grow
 # this process's memory without bound.
 MAX_RESPONSE_BYTES = 512 * 1024
+# The popup shows token usage over the dashboard's "Last 30 days" period.
+USAGE_PERIOD = "30d"
+USAGE_PATH = "/api/usage/stats?period=" + USAGE_PERIOD
 # Read timeout for the SSE stream: comfortably wider than the server's
 # 25s keepalive ping, so quiet periods look like quiet periods, not stalls.
 STREAM_TIMEOUT = 45
 # Cap collection sizes and text lengths before anything reaches QML state.
 MAX_ACTIVE_ENTRIES = 16
 MAX_RECENT_ENTRIES = 20
+MAX_USAGE_MODELS = 128
 MAX_TEXT_CHARS = 120
 COOKIE_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local", "state")),
@@ -584,6 +608,102 @@ def fetch_snapshot(opener, base):
     raise RuntimeError("dashboard returned no usable usage data")
 
 
+def usage_number(value):
+    """Coerce a dashboard counter to a finite non-negative number."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if number != number or number in (float("inf"), float("-inf")) or number < 0:
+        return 0
+    return number
+
+
+def norm_usage_models(by_model):
+    """Per-model 30-day rows from the stats endpoint's byModel map.
+
+    Mirrors the dashboard's Usage by Model table (rawModel, provider,
+    requests, input/output/cached tokens, average speed, last used), sorted
+    by total tokens descending. Zero-token (failed-only) rows are dropped so
+    the listed rows sum to the grand total. The dashboard leaves lastUsed
+    empty for period=30d; it is forwarded when present so the popup can show
+    it if the server ever fills it in.
+    """
+    rows = []
+    if not isinstance(by_model, dict):
+        return rows
+    for key, entry in by_model.items():
+        if not isinstance(entry, dict):
+            continue
+        input_tokens = int(usage_number(entry.get("promptTokens")))
+        output_tokens = int(usage_number(entry.get("completionTokens")))
+        total = input_tokens + output_tokens
+        if total <= 0:
+            continue
+        model = clip(entry.get("rawModel") or key)
+        provider = clip(entry.get("provider"))
+        if not provider and key.endswith(")"):
+            start = key.rfind("(")
+            if start >= 0:
+                provider = clip(key[start + 1:-1])
+        speed = usage_number(entry.get("avgTps"))
+        if speed <= 0:
+            speed = usage_number(entry.get("avgSpeed"))
+        rows.append({
+            "model": model,
+            "provider": provider,
+            "requests": int(usage_number(entry.get("requests"))),
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "cachedTokens": int(usage_number(entry.get("cachedTokens"))),
+            "totalTokens": total,
+            "avgSpeed": round(speed, 1),
+            "lastUsed": clip(entry.get("lastUsed"), 64),
+        })
+    rows.sort(key=lambda row: (-row["totalTokens"], -row["requests"], row["model"]))
+    return rows[:MAX_USAGE_MODELS]
+
+
+def fetch_usage(opener, base):
+    """30-day token totals plus per-model breakdown from the dashboard.
+
+    Returns ("unauthorized", None), (None, usage_dict), or raises
+    RuntimeError. Only aggregate counters and the per-model rows the popup
+    renders are forwarded; per-provider and per-account breakdowns stay on
+    the dashboard.
+    """
+    status, raw = get(opener, base, USAGE_PATH)
+    if status == 401:
+        return "unauthorized", None
+    if status != 200 or not raw:
+        raise RuntimeError("usage stats unavailable (HTTP %d)" % status)
+    try:
+        stats = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        raise RuntimeError("unreadable usage stats from dashboard")
+    if not isinstance(stats, dict):
+        raise RuntimeError("unexpected usage stats from dashboard")
+    input_tokens = int(usage_number(stats.get("totalPromptTokens")))
+    output_tokens = int(usage_number(stats.get("totalCompletionTokens")))
+    cached_tokens = int(usage_number(stats.get("totalCachedTokens")))
+    requests = int(usage_number(stats.get("totalRequests")))
+    errors = int(usage_number(stats.get("totalErrors")))
+    success_rate = usage_number(stats.get("successRate"))
+    cost = usage_number(stats.get("totalCost"))
+    return None, {
+        "period": USAGE_PERIOD,
+        "requests": requests,
+        "errors": errors,
+        "successRate": round(success_rate, 1),
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "cachedTokens": cached_tokens,
+        "totalTokens": input_tokens + output_tokens,
+        "cost": round(cost, 4),
+        "models": norm_usage_models(stats.get("byModel")),
+    }
+
+
 def emit_snapshot(stats):
     sys.stdout.write(
         json.dumps(
@@ -651,6 +771,7 @@ def main(argv):
     base = "http://localhost:20128"
     login_with_stdin = False
     stream_mode = False
+    usage_mode = False
     max_seconds = 0
     for arg in argv[1:]:
         if arg.startswith("--base="):
@@ -659,6 +780,8 @@ def main(argv):
             login_with_stdin = True
         elif arg == "--stream":
             stream_mode = True
+        elif arg == "--usage":
+            usage_mode = True
         elif arg.startswith("--max-seconds="):
             try:
                 max_seconds = max(0, int(arg[len("--max-seconds="):]))
@@ -692,6 +815,21 @@ def main(argv):
 
     if stream_mode:
         return run_stream(opener, base, max_seconds)
+
+    if usage_mode:
+        try:
+            status, usage = fetch_usage(opener, base)
+        except RuntimeError as exc:
+            fail(str(exc))
+            return 0
+        if status == "unauthorized":
+            sys.stdout.write(json.dumps({"ok": True, "authenticated": False}) + "\n")
+        else:
+            sys.stdout.write(
+                json.dumps({"ok": True, "authenticated": True, "usage": usage}) + "\n"
+            )
+        sys.stdout.flush()
+        return 0
 
     try:
         snapshot = fetch_snapshot(opener, base)

@@ -7,7 +7,8 @@ A navbar pill for the [9Router](https://github.com/decolua/9router) dashboard (O
 Idle shows the last-used model. While requests flow through the gateway the
 pill lights up: white text over a rainbow equalizer backdrop that dances like
 an audio visualizer, plus a gentle pulse. Click for a panel with live
-requests, recent models, and dashboard login when the session expires.
+requests, total token usage over the last 30 days (with a per-model
+breakdown), and dashboard login when the session expires.
 
 ## What it does
 
@@ -21,6 +22,13 @@ requests, recent models, and dashboard login when the session expires.
   completion, so its `activeRequests` field is effectively always empty.
   The widget treats each newly arrived request as activity and holds the
   busy look for 12s, refreshed by further arrivals.
+- **30-day token usage popup** — the panel shows the dashboard's last-30-days
+  total tokens (input + output, with cached input, requests, success rate and
+  estimated cost) and a per-model breakdown sorted by total tokens (top 6
+  rows plus a "+N more models" summary). Totals come from
+  `/api/usage/stats?period=30d` on a slower 60s cadence, refreshed when the
+  popup opens and on Refresh; cached tokens are a subset of input, matching
+  the dashboard's own totals.
 - **Login UI with persistent session** — password prompt panel when the
   session expires (restarts log the dashboard out). Optional remember via
   the login keyring (`secret-tool`) for silent auto re-login. The password
@@ -69,8 +77,8 @@ secret-tool clear service omarchy-9router account dashboard-password  # remember
 | `manifest.json`| Plugin metadata + settings schema                         |
 | `Service.qml`  | Singleton: polling, SSE tail, login/keyring, shared state |
 | `BarWidget.qml`| Navbar pill: text, rainbow + equalizer animation          |
-| `Panel.qml`    | Popup: live requests, recent models, login form           |
-| `monitor.py`   | Stdlib fetcher: cookie login, one-shot + `--stream` modes |
+| `Panel.qml`    | Popup: live requests, 30-day token usage + per-model breakdown, login form |
+| `monitor.py`   | Stdlib fetcher: cookie login, one-shot, `--stream` and `--usage` modes |
 
 ## Settings
 

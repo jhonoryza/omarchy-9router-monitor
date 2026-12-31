@@ -39,6 +39,14 @@ Item {
   property string lastProvider: ""
   property string lastTimestamp: ""
   property string lastFetchText: ""
+  // 30-day token totals from the dashboard's usage stats endpoint. Fetched
+  // separately from the live stream (which only carries active/recent
+  // requests) on a slower cadence, on popup open, and on manual refresh.
+  property var usage30d: null
+  property string usageError: ""
+  property bool usageLoading: false
+  property string usageFetchText: ""
+  property double lastUsageMs: 0
 
   // "Busy" window after the newest request lands. The server only ever
   // fills activeRequests while a request is mid-flight, and for short
@@ -89,12 +97,17 @@ Item {
     root.stopStream()
     if (fetchProc.running) fetchProc.running = false
     if (loginProc.running) loginProc.running = false
+    if (usageProc.running) usageProc.running = false
     root.clearCookies()
     root.auth = "unknown"
     root.errorText = ""
     root.loginError = ""
     root.activeRequests = []
     root.recentRequests = []
+    root.usage30d = null
+    root.usageError = ""
+    root.usageFetchText = ""
+    root.lastUsageMs = 0
     root.seenPrimed = false
     root.lastSeenKey = ""
     root.lastArrivalMs = 0
@@ -177,6 +190,88 @@ Item {
     fetchProc.running = true
   }
 
+  // 30-day totals are a heavier query than the live stream, so they are not
+  // tied to every poll tick. Forced fetches ignore the throttle; unforced
+  // ones (popup open) skip when the last answer is under 15s old.
+  function refreshUsage(force) {
+    if (usageProc.running) return
+    if (root.auth !== "ok") return
+    if (!force && (Date.now() - root.lastUsageMs) < 15000) return
+    root.usageLoading = true
+    root.lastUsageMs = Date.now()
+    usageProc.command = ["python3", "-u", root.scriptPath, "--base=" + root.baseUrl, "--usage"]
+    usageProc.running = true
+  }
+
+  function applyUsage(raw) {
+    var text = String(raw || "").trim()
+    if (!text) {
+      root.usageError = "Empty usage answer from dashboard"
+      root.emitChanged()
+      return
+    }
+    var data
+    try {
+      data = JSON.parse(text)
+    } catch (e) {
+      root.usageError = "Unreadable usage answer from dashboard"
+      root.emitChanged()
+      return
+    }
+    if (!data || data.ok !== true) {
+      root.usageError = root.singleLine(data && data.error ? data.error : "Usage error", 200)
+      root.emitChanged()
+      return
+    }
+    if (data.authenticated === false) {
+      root.usageError = ""
+      if (root.auth === "ok" || root.auth === "unknown") root.auth = "expired"
+      root.emitChanged()
+      return
+    }
+    var u = data.usage
+    if (!u || typeof u !== "object") {
+      root.usageError = "Dashboard returned no usage data"
+      root.emitChanged()
+      return
+    }
+    var rawModels = Array.isArray(u.models) ? u.models : []
+    var models = []
+    for (var i = 0; i < rawModels.length && models.length < 128; i++) {
+      var m = rawModels[i]
+      if (!m || typeof m !== "object") continue
+      var modelTotal = Number(m.totalTokens) || 0
+      if (modelTotal <= 0) continue
+      models.push({
+        model: root.singleLine(m.model || "unknown model", 120),
+        provider: root.singleLine(m.provider || "", 120),
+        requests: Number(m.requests) || 0,
+        inputTokens: Number(m.inputTokens) || 0,
+        outputTokens: Number(m.outputTokens) || 0,
+        cachedTokens: Number(m.cachedTokens) || 0,
+        totalTokens: modelTotal,
+        avgSpeed: Number(m.avgSpeed) || 0,
+        lastUsed: root.singleLine(m.lastUsed || "", 64)
+      })
+    }
+    root.usage30d = {
+      period: String(u.period || "30d"),
+      requests: Number(u.requests) || 0,
+      errors: Number(u.errors) || 0,
+      successRate: Number(u.successRate) || 0,
+      inputTokens: Number(u.inputTokens) || 0,
+      outputTokens: Number(u.outputTokens) || 0,
+      cachedTokens: Number(u.cachedTokens) || 0,
+      totalTokens: Number(u.totalTokens) || 0,
+      cost: Number(u.cost) || 0,
+      models: models
+    }
+    root.usageError = ""
+    root.usageFetchText = Qt.formatDateTime(new Date(), "hh:mm:ss")
+    root.lastUsageMs = Date.now()
+    root.emitChanged()
+  }
+
   // Live SSE tail: the server pushes on every request start/finish, so the
   // pill flips to busy/idle instantly instead of at poll boundaries. Each
   // line is one full snapshot; SplitParser delivers them as they arrive.
@@ -246,6 +341,11 @@ Item {
     root.auth = "expired"
     root.activeRequests = []
     root.loginError = ""
+    root.usage30d = null
+    root.usageError = ""
+    root.usageFetchText = ""
+    root.lastUsageMs = 0
+    if (usageProc.running) usageProc.running = false
     root.clearCookies()
     root.forgetSecret()
     root.emitChanged()
@@ -263,6 +363,7 @@ Item {
     if (root.auth === "ok") {
       streamRestart.restartSoon()
       Qt.callLater(root.startStream)
+      Qt.callLater(function() { root.refreshUsage(true) })
     }
   }
 
@@ -351,6 +452,46 @@ Item {
       fetchProc.running = false
       loginProc.running = false
     }
+  }
+
+  Process {
+    id: usageProc
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        usageWatchdog.stop()
+        root.usageLoading = false
+        root.applyUsage(text)
+      }
+    }
+    onExited: function(exitCode) {
+      usageWatchdog.stop()
+      if (root.usageLoading) {
+        root.usageLoading = false
+        if (root.usageError === "") root.usageError = "Usage check failed"
+        root.emitChanged()
+      }
+    }
+    onRunningChanged: {
+      if (running) usageWatchdog.restart()
+      else usageWatchdog.stop()
+    }
+  }
+
+  Timer {
+    id: usageWatchdog
+    interval: 25000
+    onTriggered: usageProc.running = false
+  }
+
+  // 30-day totals refresh once a minute while the session is live; opening
+  // the popup or hitting Refresh pulls them sooner.
+  Timer {
+    id: usageTimer
+    interval: 60000
+    running: root.auth === "ok"
+    repeat: true
+    onTriggered: root.refreshUsage(true)
   }
 
   Process {

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "jhonoryza.9router",
   "name": "9Router Monitor",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "author": "jhonoryza",
   "license": "MIT",
-  "description": "Navbar pill for the 9Router dashboard: pulses while a model request is in flight, shows the last-used model when idle, and handles dashboard login (with a password prompt UI) when the session expires.",
+  "description": "Navbar pill for the 9Router dashboard: pulses while a model request is in flight, shows the last-used model when idle, and its popup shows total token usage over the last 30 days with a per-model breakdown plus dashboard login (with a password prompt UI) when the session expires.",
   "kinds": [
     "service",
     "bar-widget"
@@ -16,7 +16,7 @@
   },
   "barWidget": {
     "displayName": "9Router Monitor",
-    "description": "Live model-request indicator for the 9Router dashboard",
+    "description": "Live model-request indicator with a 30-day token usage popup for the 9Router dashboard",
     "category": "Status",
     "allowMultiple": false,
     "defaultSection": "right",

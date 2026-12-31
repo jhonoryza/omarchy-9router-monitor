@@ -4,9 +4,10 @@ import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
-// Popup for the 9Router monitor: live activity, last model, and the password
-// prompt when the dashboard session expires. The widget owns the anchor; the
-// service owns the state — this file only renders and collects the password.
+// Popup for the 9Router monitor: live activity, last model, total token usage
+// over the last 30 days with a per-model breakdown, and the password prompt
+// when the dashboard session expires. The widget owns the anchor; the service
+// owns the state — this file only renders and collects the password.
 Panel {
   id: root
   moduleName: "jhonoryza.9router"
@@ -78,12 +79,112 @@ Panel {
   readonly property bool busyLogin: root.service ? root.service.loggingIn : false
   readonly property bool hasActivity: root.service ? root.service.hasActivity : false
   readonly property var activeList: root.service ? root.service.activeRequests : []
-  readonly property var recentList: root.service ? root.service.recentRequests : []
+  readonly property var usage: root.service ? root.service.usage30d : null
+  readonly property bool hasUsage: root.usage !== null && root.usage !== undefined
+  readonly property bool usageLoading: root.service ? root.service.usageLoading : false
+  readonly property string usageError: root.service ? String(root.service.usageError || "") : ""
+  readonly property string usageFetchText: root.service ? String(root.service.usageFetchText || "") : ""
   readonly property string loginErrorText: root.service ? String(root.service.loginError || "") : ""
   readonly property string serviceError: root.service ? String(root.service.errorText || "") : ""
   readonly property string baseUrl: root.service ? String(root.service.baseUrl || "") : ""
   readonly property bool rememberPassword: root.service ? root.service.rememberPassword : true
   readonly property string lastFetchText: root.service ? String(root.service.lastFetchText || "") : ""
+
+  readonly property var usageRows: {
+    if (!root.hasUsage) return []
+    var u = root.usage
+    var rows = [
+      { label: "Input tokens", value: root.formatInt(u.inputTokens) },
+      { label: "Output tokens", value: root.formatInt(u.outputTokens) },
+      { label: "Cached input", value: root.formatInt(u.cachedTokens) + (root.cachedPercent(u) !== "" ? " · " + root.cachedPercent(u) : "") },
+      { label: "Requests", value: root.formatInt(u.requests) + (u.requests > 0 ? " · " + Number(u.successRate).toFixed(1) + "% success" : "") },
+      { label: "Est. cost", value: root.formatCost(u.cost) }
+    ]
+    return rows
+  }
+
+  // Per-model breakdown: top rows by total tokens, the rest summarized in a
+  // "+N more models" line so a long tail cannot push the connection section
+  // off the popup.
+  readonly property int maxModelRows: 6
+  readonly property var usageModels: {
+    if (!root.hasUsage || !Array.isArray(root.usage.models)) return []
+    return root.usage.models.slice(0, root.maxModelRows)
+  }
+  readonly property int hiddenModelCount: {
+    if (!root.hasUsage || !Array.isArray(root.usage.models)) return 0
+    return Math.max(0, root.usage.models.length - root.maxModelRows)
+  }
+  readonly property double hiddenModelTokens: {
+    if (!root.hasUsage || !Array.isArray(root.usage.models)) return 0
+    var sum = 0
+    for (var i = root.maxModelRows; i < root.usage.models.length; i++) {
+      sum += Number(root.usage.models[i].totalTokens) || 0
+    }
+    return sum
+  }
+
+  function formatInt(value) {
+    var n = Math.round(Number(value) || 0)
+    var negative = n < 0
+    var digits = String(Math.abs(n))
+    var out = ""
+    while (digits.length > 3) {
+      out = "," + digits.slice(-3) + out
+      digits = digits.slice(0, -3)
+    }
+    return (negative ? "-" : "") + digits + out
+  }
+
+  function formatCompact(value) {
+    var n = Number(value) || 0
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B"
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M"
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + "K"
+    return String(Math.round(n))
+  }
+
+  function formatCost(value) {
+    return "$" + (Number(value) || 0).toFixed(2)
+  }
+
+  function cachedPercent(u) {
+    if (!u || !u.inputTokens) return ""
+    var pct = Math.max(0, Math.min(100, (u.cachedTokens / u.inputTokens) * 100))
+    return pct.toFixed(1) + "% of input"
+  }
+
+  function agoText(iso) {
+    if (!iso) return ""
+    var then = Date.parse(iso)
+    if (isNaN(then)) return ""
+    var secs = Math.max(0, Math.floor((Date.now() - then) / 1000))
+    if (secs < 10) return "just now"
+    if (secs < 60) return secs + "s ago"
+    var mins = Math.floor(secs / 60)
+    if (mins < 60) return mins + "m ago"
+    var hours = Math.floor(mins / 60)
+    if (hours < 24) return hours + "h ago"
+    return Math.floor(hours / 24) + "d ago"
+  }
+
+  function modelMetaText(m) {
+    if (!m) return ""
+    var bits = []
+    if (m.provider) bits.push(String(m.provider))
+    bits.push(root.formatInt(m.requests) + " req")
+    if (Number(m.avgSpeed) > 0) bits.push(Number(m.avgSpeed).toFixed(1) + " tok/s")
+    if (m.lastUsed) {
+      var ago = root.agoText(m.lastUsed)
+      if (ago) bits.push(ago)
+    }
+    return bits.join(" · ")
+  }
+
+  function modelTokenText(m) {
+    if (!m) return ""
+    return "in " + root.formatInt(m.inputTokens) + " · out " + root.formatInt(m.outputTokens) + " · cached " + root.formatInt(m.cachedTokens)
+  }
 
   function focusPasswordIfNeeded() {
     if (root.opened && root.expired && !root.busyLogin) passwordField.forceActiveFocus()
@@ -201,6 +302,7 @@ Panel {
   onOpenedChanged: {
     if (root.opened) {
       syncConnectionDraft()
+      if (root.service && typeof root.service.refreshUsage === "function") root.service.refreshUsage(false)
       Qt.callLater(function() { if (keyCatcher) keyCatcher.forceActiveFocus() })
       Qt.callLater(focusPasswordIfNeeded)
     } else {
@@ -242,24 +344,11 @@ Panel {
 
   function refresh() {
     if (root.service && typeof root.service.refresh === "function") root.service.refresh()
+    if (root.service && typeof root.service.refreshUsage === "function") root.service.refreshUsage(true)
   }
 
   function logout() {
     if (root.service && typeof root.service.logout === "function") root.service.logout()
-  }
-
-  function agoText(iso) {
-    if (!iso) return ""
-    var then = Date.parse(iso)
-    if (isNaN(then)) return ""
-    var secs = Math.max(0, Math.floor((Date.now() - then) / 1000))
-    if (secs < 10) return "just now"
-    if (secs < 60) return secs + "s ago"
-    var mins = Math.floor(secs / 60)
-    if (mins < 60) return mins + "m ago"
-    var hours = Math.floor(mins / 60)
-    if (hours < 24) return hours + "h ago"
-    return Math.floor(hours / 24) + "d ago"
   }
 
   IpcHandler {
@@ -491,58 +580,251 @@ Panel {
             }
           }
 
-          // ---- recent models --------------------------------------------------
+          // ---- 30-day token usage -------------------------------------------
           Column {
-            visible: root.recentList.length > 0
+            visible: root.authed || root.hasUsage || root.usageError !== ""
             width: parent.width
-            spacing: Style.space(4)
+            spacing: Style.space(8)
 
             PanelSectionHeader {
               width: parent.width
-              text: "RECENT MODELS"
+              text: "TOKEN USAGE · LAST 30 DAYS"
             }
 
-            Repeater {
-              model: root.recentList.slice(0, 8)
+            Rectangle {
+              visible: root.hasUsage
+              width: parent.width
+              height: totalColumn.implicitHeight + Style.space(24)
+              radius: Style.cornerRadius
+              color: Style.hoverFillFor(root.bar ? root.bar.foreground : Color.foreground, Color.accent)
 
-              Row {
-                required property var modelData
-                width: parent.width
-                spacing: Style.space(8)
+              Column {
+                id: totalColumn
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.leftMargin: Style.space(14)
+                anchors.rightMargin: Style.space(14)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
 
                 Text {
-                  width: parent.width - timeText.implicitWidth - Style.space(8)
+                  width: parent.width
                   textFormat: Text.PlainText
-                  text: {
-                    var s = String(modelData.model || "")
-                    if (modelData.provider) s += "  ·  " + String(modelData.provider)
-                    return s
-                  }
+                  text: root.hasUsage ? root.formatInt(root.usage.totalTokens) : ""
                   color: root.bar ? root.bar.foreground : Color.foreground
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.bodySmall
+                  font.pixelSize: Style.font.display
+                  font.bold: true
                   elide: Text.ElideRight
                 }
 
                 Text {
-                  id: timeText
-                  anchors.verticalCenter: parent.verticalCenter
+                  width: parent.width
                   textFormat: Text.PlainText
-                  text: root.agoText(modelData.timestamp)
-                  color: root.bar ? Qt.darker(root.bar.foreground, 1.5) : Color.muted
+                  text: root.hasUsage
+                    ? ("total tokens · " + root.formatCompact(root.usage.totalTokens) + " · input + output")
+                    : ""
+                  color: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Color.muted
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
                 }
               }
+            }
+
+            Column {
+              visible: root.hasUsage
+              width: parent.width
+              spacing: Style.space(4)
+
+              Repeater {
+                model: root.usageRows
+
+                Row {
+                  required property var modelData
+                  width: parent.width
+                  spacing: Style.space(8)
+
+                  Text {
+                    width: parent.width - usageValueText.implicitWidth - Style.space(8)
+                    textFormat: Text.PlainText
+                    text: String(modelData.label || "")
+                    color: root.bar ? Qt.darker(root.bar.foreground, 1.35) : Color.muted
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    elide: Text.ElideRight
+                  }
+
+                  Text {
+                    id: usageValueText
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: String(modelData.value || "")
+                    color: root.bar ? root.bar.foreground : Color.foreground
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.bodySmall
+                    font.bold: true
+                  }
+                }
+              }
+            }
+
+            PanelSectionHeader {
+              visible: root.usageModels.length > 0
+              width: parent.width
+              text: "BY MODEL · LAST 30 DAYS"
+            }
+
+            Column {
+              visible: root.usageModels.length > 0
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: root.usageModels
+
+                Rectangle {
+                  required property var modelData
+                  width: parent.width
+                  height: modelRow.implicitHeight + Style.space(16)
+                  radius: Style.cornerRadius
+                  color: Style.normalFillFor(root.bar ? root.bar.foreground : Color.foreground, Color.accent)
+
+                  Column {
+                    id: modelRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: Style.space(10)
+                    anchors.rightMargin: Style.space(10)
+                    anchors.verticalCenter: parent.verticalCenter
+                    spacing: Style.space(2)
+
+                    Row {
+                      width: parent.width
+                      spacing: Style.space(8)
+
+                      Text {
+                        width: parent.width - modelTotalText.implicitWidth - Style.space(8)
+                        textFormat: Text.PlainText
+                        text: String(modelData.model || "unknown model")
+                        color: root.bar ? root.bar.foreground : Color.foreground
+                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                        elide: Text.ElideRight
+                      }
+
+                      Text {
+                        id: modelTotalText
+                        anchors.verticalCenter: parent.verticalCenter
+                        textFormat: Text.PlainText
+                        text: root.formatCompact(modelData.totalTokens)
+                        color: root.bar ? root.bar.foreground : Color.foreground
+                        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                      }
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: root.modelMetaText(modelData)
+                      color: root.bar ? Qt.darker(root.bar.foreground, 1.45) : Color.muted
+                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+
+                    Text {
+                      width: parent.width
+                      textFormat: Text.PlainText
+                      text: root.modelTokenText(modelData)
+                      color: root.bar ? Qt.darker(root.bar.foreground, 1.3) : Color.muted
+                      font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                      font.pixelSize: Style.font.caption
+                      elide: Text.ElideRight
+                    }
+                  }
+                }
+              }
+            }
+
+            Text {
+              visible: root.hiddenModelCount > 0
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "+" + root.hiddenModelCount + " more model" + (root.hiddenModelCount === 1 ? "" : "s") + " · " + root.formatCompact(root.hiddenModelTokens) + " tokens"
+              color: root.bar ? Qt.darker(root.bar.foreground, 1.45) : Color.muted
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+            }
+
+            Text {
+              visible: root.hasUsage && root.usage.requests === 0
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "No requests recorded in the last 30 days."
+              color: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Color.muted
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.italic: true
+            }
+
+            Text {
+              visible: root.hasUsage && root.usageFetchText !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              text: "30-day stats updated " + root.usageFetchText
+              color: root.bar ? Qt.darker(root.bar.foreground, 1.6) : Color.muted
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              visible: !root.hasUsage && root.authed && root.usageLoading
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "Loading 30-day token usage…"
+              color: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Color.muted
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.italic: true
+            }
+
+            Text {
+              visible: root.usageError !== ""
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "Usage: " + root.usageError
+              color: Color.urgent
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              visible: !root.hasUsage && root.authed && !root.usageLoading && root.usageError === ""
+              width: parent.width
+              textFormat: Text.PlainText
+              wrapMode: Text.WordWrap
+              text: "Waiting for 30-day usage stats…"
+              color: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Color.muted
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.italic: true
             }
           }
 
           Text {
-            visible: !root.hasActivity && !root.expired && root.recentList.length === 0
+            visible: !root.expired && root.serviceError !== ""
             width: parent.width
             textFormat: Text.PlainText
             wrapMode: Text.WordWrap
-            text: root.serviceError !== "" ? ("Dashboard: " + root.serviceError) : "No requests seen yet. Send a prompt through the gateway and it shows up here."
+            text: "Dashboard: " + root.serviceError
             color: root.bar ? Qt.darker(root.bar.foreground, 1.4) : Color.muted
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.bodySmall
@@ -675,7 +957,7 @@ Panel {
             visible: root.lastFetchText !== ""
             width: parent.width
             textFormat: Text.PlainText
-            text: "Updated " + root.lastFetchText + (root.baseUrl !== "" ? " · " + root.baseUrl : "")
+            text: "Live updated " + root.lastFetchText + (root.baseUrl !== "" ? " · " + root.baseUrl : "")
             color: root.bar ? Qt.darker(root.bar.foreground, 1.6) : Color.muted
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
